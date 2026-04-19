@@ -116,6 +116,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
   double? _lastSampleLat;
   double? _lastSampleLon;
   double? _lastSampleCourseDeg;
+  final List<Offset> _gpsTrail = <Offset>[];
 
   static const double _speedStationaryMaxMps = 0.8;
   static const double _speedWalkingMaxMps = 2.8;
@@ -544,7 +545,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
       setState(() => _gpsForwarding = true);
 
       if (_mobilePlatform && Platform.isIOS) {
-        _gpsPollTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+        _gpsPollTimer = Timer.periodic(const Duration(seconds: 1), (_) {
           unawaited(_pollGpsPosition());
         });
         await _pollGpsPosition();
@@ -686,6 +687,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
     _lastGpsForwardTs = now;
     _lastGpsForwardLat = filtered.$1;
     _lastGpsForwardLon = filtered.$2;
+    _rememberTrailPoint(filtered.$1, filtered.$2);
     if (_isHeadingUsable(position.heading)) {
       _lastAcceptedHeadingDeg = _normalizeDeg(position.heading);
     }
@@ -703,6 +705,20 @@ class _ViewerScreenState extends State<ViewerScreen> {
     }
 
     await _sendCommand(cmd, allowLongWrite: true);
+  }
+
+  void _rememberTrailPoint(double lat, double lon) {
+    if (!lat.isFinite || !lon.isFinite) return;
+    final point = Offset(lon, lat);
+    final last = _gpsTrail.isNotEmpty ? _gpsTrail.last : null;
+    if (last != null) {
+      final moved = Geolocator.distanceBetween(last.dy, last.dx, lat, lon);
+      if (moved < 1.5) return;
+    }
+    _gpsTrail.add(point);
+    if (_gpsTrail.length > 96) {
+      _gpsTrail.removeRange(0, _gpsTrail.length - 96);
+    }
   }
 
   String? _gpsRejectReason(Position p) {
@@ -862,14 +878,14 @@ class _ViewerScreenState extends State<ViewerScreen> {
     }
     return const _GpsMotionProfile(
       name: 'vehicle',
-      minInterval: Duration(seconds: 1),
-      forceInterval: Duration(seconds: 3),
-      baseMoveThresholdM: 3.0,
-      accuracyScale: 0.22,
-      minMoveThresholdM: 2.0,
-      maxMoveThresholdM: 12.0,
-      smoothingAlphaMin: 0.35,
-      smoothingAlphaMax: 0.82,
+      minInterval: Duration(milliseconds: 900),
+      forceInterval: Duration(seconds: 2),
+      baseMoveThresholdM: 2.0,
+      accuracyScale: 0.16,
+      minMoveThresholdM: 1.2,
+      maxMoveThresholdM: 8.0,
+      smoothingAlphaMin: 0.48,
+      smoothingAlphaMax: 0.9,
     );
   }
 
