@@ -86,10 +86,13 @@ class _ViewerScreenState extends State<ViewerScreen> {
   StreamSubscription<BluetoothConnectionState>? _connSub;
   StreamSubscription<Position>? _gpsSub;
   Timer? _autoRetryTimer;
+  Timer? _gpsPollTimer;
   Future<void> _bleWriteQueue = Future<void>.value();
+  bool _gpsPollInFlight = false;
 
   String _connectionState = 'Disconnected';
   String _statusJson = 'No status yet';
+  String _gpsStatus = 'GPS idle';
   bool _isScanning = false;
   bool _gpsForwarding = false;
   bool _isConnecting = false;
@@ -100,6 +103,10 @@ class _ViewerScreenState extends State<ViewerScreen> {
   DateTime? _lastGpsForwardTs;
   double? _lastGpsForwardLat;
   double? _lastGpsForwardLon;
+  double? _lastGpsAccuracyM;
+  DateTime? _lastGpsFixTs;
+  double? _lastGpsFixLat;
+  double? _lastGpsFixLon;
   double? _smoothLat;
   double? _smoothLon;
   double? _smoothAccuracy;
@@ -122,7 +129,10 @@ class _ViewerScreenState extends State<ViewerScreen> {
   void initState() {
     super.initState();
     if (_mobilePlatform) {
-      unawaited(_bootstrapAutoConnect());
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        unawaited(_bootstrapAutoConnect());
+      });
     }
   }
 
@@ -134,6 +144,8 @@ class _ViewerScreenState extends State<ViewerScreen> {
     _connSub?.cancel();
     _gpsSub?.cancel();
     _autoRetryTimer?.cancel();
+    _gpsPollTimer?.cancel();
+    _gpsPollInFlight = false;
     if (_device != null) {
       unawaited(_device!.disconnect());
     }
@@ -141,16 +153,42 @@ class _ViewerScreenState extends State<ViewerScreen> {
   }
 
   Future<void> _requestPermissions() async {
-    final perms = <Permission>[
-      Permission.bluetoothScan,
-      Permission.bluetoothConnect,
-      Permission.locationWhenInUse,
-      Permission.notification,
-    ];
-    if (_mobilePlatform && Platform.isIOS) {
-      perms.add(Permission.locationAlways);
-    }
+    final perms =
+        _mobilePlatform && Platform.isIOS
+            ? <Permission>[
+              Permission.bluetooth,
+            ]
+            : <Permission>[
+              Permission.bluetoothScan,
+              Permission.bluetoothConnect,
+              Permission.locationWhenInUse,
+              Permission.notification,
+            ];
     await perms.request();
+  }
+
+  Future<bool> _ensureBleReadyForScan() async {
+    if (!_mobilePlatform) return true;
+
+    final state = await FlutterBluePlus.adapterState.first;
+    if (state == BluetoothAdapterState.on) {
+      return true;
+    }
+
+    if (mounted) {
+      setState(() {
+        _connectionState =
+            state == BluetoothAdapterState.off
+                ? 'Bluetooth is off'
+                : 'Bluetooth unavailable: $state';
+      });
+    } else {
+      _connectionState =
+          state == BluetoothAdapterState.off
+              ? 'Bluetooth is off'
+              : 'Bluetooth unavailable: $state';
+    }
+    return false;
   }
 
   Future<void> _setForegroundService({
@@ -175,11 +213,16 @@ class _ViewerScreenState extends State<ViewerScreen> {
   bool _isMasterCandidate(ScanResult r) {
     final name = r.device.platformName;
     final advName = r.advertisementData.advName;
-    return name.contains('FARMER_MASTER') ||
+    final targetService = kServiceUuid.toString().toLowerCase();
+    final serviceMatch = r.advertisementData.serviceUuids.any(
+      (uuid) => uuid.toString().toLowerCase() == targetService,
+    );
+    final nameMatch =
+        name.contains('FARMER_MASTER') ||
         name.contains('FARMER') ||
         advName.contains('FARMER_MASTER') ||
-        advName.contains('FARMER') ||
-        name.contains('RTK_BT_PERIPHERAL');
+        advName.contains('FARMER');
+    return serviceMatch || nameMatch;
   }
 
   ScanResult? _bestMasterCandidate(List<ScanResult> results) {
@@ -206,6 +249,10 @@ class _ViewerScreenState extends State<ViewerScreen> {
 
   Future<void> _startScan({bool autoConnect = false}) async {
     await _requestPermissions();
+    if (!await _ensureBleReadyForScan()) return;
+    final allowIosFallback =
+        _mobilePlatform && Platform.isIOS && autoConnect;
+    var usedIosFallback = false;
 
     setState(() {
       _isScanning = true;
@@ -213,18 +260,39 @@ class _ViewerScreenState extends State<ViewerScreen> {
     });
 
     await _scanSub?.cancel();
+    await FlutterBluePlus.stopScan();
     _scanSub = FlutterBluePlus.scanResults.listen((results) {
-      final filtered = results.where(_isMasterCandidate).toList();
+      if (_isScanning) {
+        for (final result in results) {
+          debugPrint(
+            '[BLE] ${result.device.remoteId.str} '
+            'name="${result.device.platformName}" '
+            'adv="${result.advertisementData.advName}" '
+            'rssi=${result.rssi} '
+            'svc=${result.advertisementData.serviceUuids.length}',
+          );
+        }
+      }
+
+      final visibleResults =
+          _mobilePlatform && Platform.isIOS
+              ? results
+              : results.where(_isMasterCandidate).toList();
       setState(() {
         _scanResults
           ..clear()
-          ..addAll(filtered);
+          ..addAll(visibleResults);
       });
 
       if (autoConnect && _device == null && !_isConnecting) {
-        final candidate = _bestMasterCandidate(filtered);
-        if (candidate != null) {
-          unawaited(_connect(candidate));
+        final strictCandidate = _bestMasterCandidate(results);
+        if (strictCandidate != null) {
+          unawaited(_connect(strictCandidate));
+        } else if (allowIosFallback && !usedIosFallback && results.isNotEmpty) {
+          usedIosFallback = true;
+          final fallback = [...results]
+            ..sort((a, b) => b.rssi.compareTo(a.rssi));
+          unawaited(_connect(fallback.first));
         }
       }
     });
@@ -425,9 +493,16 @@ class _ViewerScreenState extends State<ViewerScreen> {
     if (enabled) {
       await _gpsSub?.cancel();
       _gpsSub = null;
+      _gpsPollTimer?.cancel();
+      _gpsPollTimer = null;
+      _gpsPollInFlight = false;
       _lastGpsForwardTs = null;
       _lastGpsForwardLat = null;
       _lastGpsForwardLon = null;
+      _lastGpsAccuracyM = null;
+      _lastGpsFixTs = null;
+      _lastGpsFixLat = null;
+      _lastGpsFixLon = null;
       _smoothLat = null;
       _smoothLon = null;
       _smoothAccuracy = null;
@@ -437,114 +512,237 @@ class _ViewerScreenState extends State<ViewerScreen> {
       _lastSampleLat = null;
       _lastSampleLon = null;
       _lastSampleCourseDeg = null;
+      if (mounted) {
+        setState(() {
+          _gpsStatus = 'Waiting for phone GPS...';
+        });
+      } else {
+        _gpsStatus = 'Waiting for phone GPS...';
+      }
 
       final serviceEnabled = await Geolocator.isLocationServiceEnabled();
-      if (!serviceEnabled) return;
+      if (!serviceEnabled) {
+        setState(() {
+          _gpsForwarding = false;
+          _gpsStatus = 'Location Services are off';
+          _connectionState = 'Enable Location Services on the phone';
+        });
+        return;
+      }
 
       final perm = await Geolocator.requestPermission();
       if (perm == LocationPermission.denied ||
           perm == LocationPermission.deniedForever) {
+        setState(() {
+          _gpsForwarding = false;
+          _gpsStatus = 'Location permission denied';
+          _connectionState = 'Grant location access for GPS forwarding';
+        });
         return;
       }
 
-      final LocationSettings locationSettings;
+      setState(() => _gpsForwarding = true);
+
       if (_mobilePlatform && Platform.isIOS) {
-        locationSettings = const AppleSettings(
-          accuracy: LocationAccuracy.best,
-          distanceFilter: 1,
-          pauseLocationUpdatesAutomatically: false,
-          allowBackgroundLocationUpdates: true,
-          showBackgroundLocationIndicator: true,
-        );
-      } else {
-        locationSettings = const LocationSettings(
-          accuracy: LocationAccuracy.best,
-          distanceFilter: 1,
-        );
+        _gpsPollTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+          unawaited(_pollGpsPosition());
+        });
+        await _pollGpsPosition();
+        return;
       }
+
+      const locationSettings = LocationSettings(
+        accuracy: LocationAccuracy.best,
+        distanceFilter: 1,
+      );
 
       _gpsSub =
           Geolocator.getPositionStream(
             locationSettings: locationSettings,
           ).listen(
             (position) async {
-              if (!_gpsForwarding || _device == null) return;
-              if (!_isUsableGps(position)) return;
-
-              final now = DateTime.now().toUtc();
-              final speedMps = _effectiveSpeedMps(position, now);
-              final profile = _profileForSpeed(speedMps);
-              if (!_passesHeadingOutlierGate(position, now, speedMps)) {
-                _rememberSample(position, now);
-                return;
-              }
-              _updateBurstState(position, now, speedMps);
-              final burstActive =
-                  _burstUntilUtc != null && now.isBefore(_burstUntilUtc!);
-              if (!_shouldForwardNow(
-                position,
-                now,
-                profile: profile,
-                burstActive: burstActive,
-              )) {
-                _rememberSample(position, now);
-                return;
-              }
-
-              final filtered = _smoothPosition(position);
-              final fix = 1;
-              final lat = _safeCoord(filtered.$1);
-              final lon = _safeCoord(filtered.$2);
-              final alt = _safeNumber(position.altitude);
-              final speed = _safeNumber(speedMps);
-              final heading = _safeNumber(position.heading);
-              final cmd =
-                  'GPS_SET,${now.toIso8601String()},$lat,$lon,$alt,$speed,$heading,$fix';
-
-              _lastGpsForwardTs = now;
-              _lastGpsForwardLat = filtered.$1;
-              _lastGpsForwardLon = filtered.$2;
-              if (_isHeadingUsable(position.heading)) {
-                _lastAcceptedHeadingDeg = _normalizeDeg(position.heading);
-              }
-              _rememberSample(position, now);
-
-              await _sendCommand(cmd, allowLongWrite: true);
+              await _processGpsPosition(position);
             },
             onError: (e) {
               if (mounted) {
                 setState(() {
                   _gpsForwarding = false;
                   _connectionState = 'GPS stream error: $e';
+                  _gpsStatus = 'GPS stream error';
                 });
               } else {
                 _gpsForwarding = false;
                 _connectionState = 'GPS stream error: $e';
+                _gpsStatus = 'GPS stream error';
               }
             },
           );
     } else {
       await _gpsSub?.cancel();
       _gpsSub = null;
+      _gpsPollTimer?.cancel();
+      _gpsPollTimer = null;
+      _gpsPollInFlight = false;
+      if (mounted) {
+        setState(() {
+          _gpsStatus = 'GPS forwarding off';
+        });
+      } else {
+        _gpsStatus = 'GPS forwarding off';
+      }
+      setState(() => _gpsForwarding = false);
+      return;
     }
 
     setState(() => _gpsForwarding = enabled);
   }
 
-  bool _isUsableGps(Position p) {
-    if (!p.latitude.isFinite || !p.longitude.isFinite) return false;
+  Future<void> _pollGpsPosition() async {
+    if (!_gpsForwarding || _device == null) return;
+    if (_gpsPollInFlight) return;
+    _gpsPollInFlight = true;
+    try {
+      final position = await Geolocator.getCurrentPosition(
+        desiredAccuracy: LocationAccuracy.best,
+      );
+      await _processGpsPosition(position);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _gpsForwarding = false;
+          _gpsStatus = 'GPS poll error';
+          _connectionState = 'GPS poll error: $e';
+        });
+      } else {
+        _gpsForwarding = false;
+        _gpsStatus = 'GPS poll error';
+        _connectionState = 'GPS poll error: $e';
+      }
+      _gpsPollTimer?.cancel();
+      _gpsPollTimer = null;
+    } finally {
+      _gpsPollInFlight = false;
+    }
+  }
+
+  Future<void> _processGpsPosition(Position position) async {
+    if (!_gpsForwarding || _device == null) return;
+    final timestamp = position.timestamp.toUtc();
+    if (mounted) {
+      setState(() {
+        _lastGpsFixTs = timestamp;
+        _lastGpsFixLat = position.latitude;
+        _lastGpsFixLon = position.longitude;
+        _lastGpsAccuracyM = position.accuracy;
+      });
+    } else {
+      _lastGpsFixTs = timestamp;
+      _lastGpsFixLat = position.latitude;
+      _lastGpsFixLon = position.longitude;
+      _lastGpsAccuracyM = position.accuracy;
+    }
+    final gpsRejectReason = _gpsRejectReason(position);
+    if (gpsRejectReason != null) {
+      if (mounted) {
+        setState(() {
+          _gpsStatus = gpsRejectReason;
+        });
+      } else {
+        _gpsStatus = gpsRejectReason;
+      }
+      return;
+    }
+
+    final now = DateTime.now().toUtc();
+    final speedMps = _effectiveSpeedMps(position, now);
+    final profile = _profileForSpeed(speedMps);
+    if (!_passesHeadingOutlierGate(position, now, speedMps)) {
+      _rememberSample(position, now);
+      return;
+    }
+    _updateBurstState(position, now, speedMps);
+    final burstActive =
+        _burstUntilUtc != null && now.isBefore(_burstUntilUtc!);
+    if (!_shouldForwardNow(
+      position,
+      now,
+      profile: profile,
+      burstActive: burstActive,
+    )) {
+      _rememberSample(position, now);
+      return;
+    }
+
+    final filtered = _smoothPosition(position);
+    final fix = 1;
+    final lat = _safeCoord(filtered.$1);
+    final lon = _safeCoord(filtered.$2);
+    final alt = _safeNumber(position.altitude);
+    final speed = _safeNumber(speedMps);
+    final heading = _safeNumber(position.heading);
+    final cmd =
+        'GPS_SET,${now.toIso8601String()},$lat,$lon,$alt,$speed,$heading,$fix';
+
+    _lastGpsForwardTs = now;
+    _lastGpsForwardLat = filtered.$1;
+    _lastGpsForwardLon = filtered.$2;
+    if (_isHeadingUsable(position.heading)) {
+      _lastAcceptedHeadingDeg = _normalizeDeg(position.heading);
+    }
+    _rememberSample(position, now);
+    if (mounted) {
+      setState(() {
+        _gpsStatus =
+            'Forwarding ${filtered.$1.toStringAsFixed(6)}, '
+            '${filtered.$2.toStringAsFixed(6)}';
+      });
+    } else {
+      _gpsStatus =
+          'Forwarding ${filtered.$1.toStringAsFixed(6)}, '
+          '${filtered.$2.toStringAsFixed(6)}';
+    }
+
+    await _sendCommand(cmd, allowLongWrite: true);
+  }
+
+  String? _gpsRejectReason(Position p) {
+    if (!p.latitude.isFinite || !p.longitude.isFinite) {
+      return 'GPS coordinates invalid';
+    }
     if (p.latitude.abs() < 0.000001 && p.longitude.abs() < 0.000001) {
-      return false;
+      return 'GPS fix still zeroed';
     }
 
     final acc = p.accuracy;
-    if (!acc.isFinite || acc <= 0) return false;
-    if (acc > 45) return false;
+    if (!acc.isFinite || acc <= 0) return 'GPS accuracy unavailable';
+    final maxAcc = _mobilePlatform && Platform.isIOS ? 65.0 : 45.0;
+    if (acc > maxAcc) return 'GPS accuracy too weak: ${acc.toStringAsFixed(1)}m';
 
     final age = DateTime.now().toUtc().difference(p.timestamp.toUtc()).abs();
-    if (age > const Duration(seconds: 8)) return false;
+    if (age > const Duration(seconds: 8)) {
+      return 'GPS fix stale: ${age.inSeconds}s old';
+    }
 
-    return true;
+    return null;
+  }
+
+  String _formatCoord(double? value) {
+    if (value == null || !value.isFinite) return '--';
+    return value.toStringAsFixed(6);
+  }
+
+  String _formatMeters(double? value) {
+    if (value == null || !value.isFinite) return '--';
+    return '${value.toStringAsFixed(1)}m';
+  }
+
+  String _formatUtcTime(DateTime? value) {
+    if (value == null) return '--';
+    final utc = value.toUtc();
+    final hh = utc.hour.toString().padLeft(2, '0');
+    final mm = utc.minute.toString().padLeft(2, '0');
+    final ss = utc.second.toString().padLeft(2, '0');
+    return '$hh:$mm:$ss UTC';
   }
 
   bool _shouldForwardNow(
@@ -1077,6 +1275,56 @@ class _ViewerScreenState extends State<ViewerScreen> {
                     border: Border.all(color: neonSoft.withValues(alpha: 0.45)),
                   ),
                   padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'GPS PIPELINE',
+                        style: theme.textTheme.labelLarge?.copyWith(
+                          color: neon,
+                          letterSpacing: 0.9,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        _gpsStatus,
+                        style: const TextStyle(
+                          color: Color(0xFFC2FFD2),
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        'Phone fix: ${_formatCoord(_lastGpsFixLat)}, ${_formatCoord(_lastGpsFixLon)}'
+                        ' | acc ${_formatMeters(_lastGpsAccuracyM)}'
+                        ' | ${_formatUtcTime(_lastGpsFixTs)}',
+                        style: const TextStyle(
+                          color: Color(0xFF7BD093),
+                          fontSize: 12,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Last GPS_SET: ${_formatCoord(_lastGpsForwardLat)}, ${_formatCoord(_lastGpsForwardLon)}'
+                        ' | ${_formatUtcTime(_lastGpsForwardTs)}',
+                        style: const TextStyle(
+                          color: Color(0xFF7BD093),
+                          fontSize: 12,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Container(
+                  decoration: BoxDecoration(
+                    color: panelDeep,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: neonSoft.withValues(alpha: 0.45)),
+                  ),
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                   child: Row(
                     children: [
                       Expanded(
@@ -1224,9 +1472,13 @@ class _ViewerScreenState extends State<ViewerScreen> {
                             itemCount: _scanResults.length,
                             itemBuilder: (context, index) {
                               final r = _scanResults[index];
-                              final name = r.device.platformName.isEmpty
+                              final resolvedName =
+                                  r.device.platformName.isNotEmpty
+                                      ? r.device.platformName
+                                      : r.advertisementData.advName;
+                              final name = resolvedName.isEmpty
                                   ? '(unnamed device)'
-                                  : r.device.platformName;
+                                  : resolvedName;
                               return ListTile(
                                 dense: true,
                                 leading: const Icon(
